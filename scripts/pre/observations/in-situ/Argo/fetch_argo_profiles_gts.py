@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """
 fetch_argo_profiles_gts.py
-Fetches Argo profile index records for a given UTC date using Python stdlib
-urllib.request (no 'requests' dependency), outputs a timestamped summary CSV
-(argo_counts_YYYYMMDDHH.csv), and generates a 4-panel global map at 00 UTC.
+Fetches Argo profile index records for a given UTC date from the Ifremer GDAC
+using Python stdlib urllib.request with exponential backoff retries, outputs a
+timestamped summary CSV (argo_counts_YYYYMMDDHH.csv), and generates a 4-panel
+global map at 00 UTC.
 """
 
 import argparse
 from datetime import datetime, timezone
 import io
 import os
+import socket
+import time
+import urllib.error
 import urllib.request
 
 import matplotlib
@@ -20,6 +24,7 @@ import numpy as np
 import pandas as pd
 
 INDEX_URL = "https://data-argo.ifremer.fr/ar_index_global_prof.txt"
+EXPECTED_HEADER_PREFIX = "file,date,latitude,longitude,ocean"
 
 DAC_TO_BULLETIN_HEADER = {
     "aoml": "KWBC",
@@ -53,27 +58,51 @@ def parse_target_yyyymmdd(target_date: str | None = None) -> str:
 def fetch_and_clean_argo_profiles(
     yyyymmdd: str,
     url: str = INDEX_URL,
-    timeout: int = 90,
+    timeout: int = 120,
+    max_attempts: int = 5,
 ) -> pd.DataFrame:
-    """Streams matching lines via stdlib urllib.request and enforces uniform validation."""
+    """Streams matching lines from Ifremer GDAC with exponential backoff retries."""
     matched_lines = []
     header = None
+    last_err = None
 
-    req = urllib.request.Request(url, headers={"User-Agent": "RTOFS-Argo-Audit/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        for raw_bytes in resp:
-            raw_line = raw_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
-            if not raw_line or raw_line.startswith("#"):
-                continue
+    for attempt in range(1, max_attempts + 1):
+        matched_lines = []
+        header = None
+        try:
+            print(f"[Attempt {attempt}/{max_attempts}] Fetching {url} ...")
+            req = urllib.request.Request(url, headers={"User-Agent": "RTOFS-Argo-Audit/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                for raw_bytes in resp:
+                    raw_line = raw_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if not raw_line or raw_line.startswith("#"):
+                        continue
+                    if header is None:
+                        if not raw_line.startswith(EXPECTED_HEADER_PREFIX):
+                            raise RuntimeError(
+                                f"Unexpected header from {url}: {raw_line[:80]!r}"
+                            )
+                        header = raw_line
+                        continue
+                    parts = raw_line.split(",")
+                    if len(parts) >= 2 and parts[1].startswith(yyyymmdd):
+                        matched_lines.append(raw_line)
             if header is None:
-                header = raw_line
-                continue
-            parts = raw_line.split(",")
-            if len(parts) >= 2 and parts[1].startswith(yyyymmdd):
-                matched_lines.append(raw_line)
+                raise RuntimeError(f"No header found in Argo index file from {url}.")
+            last_err = None
+            break
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, RuntimeError) as exc:
+            last_err = exc
+            print(f"WARNING: Attempt {attempt} failed: {exc}")
+            if attempt < max_attempts:
+                sleep_sec = 20 * (2 ** (attempt - 1))  # 20s, 40s, 80s, 160s
+                print(f"Retrying in {sleep_sec}s...")
+                time.sleep(sleep_sec)
 
-    if header is None:
-        raise RuntimeError("No header found in Argo index file.")
+    if last_err is not None:
+        raise RuntimeError(
+            f"All {max_attempts} attempts to fetch Argo index from {url} failed."
+        ) from last_err
 
     cols = [
         "file", "date", "latitude", "longitude", "ocean",
