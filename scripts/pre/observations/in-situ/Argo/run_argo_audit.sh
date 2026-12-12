@@ -6,8 +6,10 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+CURRENT_UTC_HOUR=$(date -u +%H)
 
-# 1. --- Input Validation (1 optional date argument; defaults to today UTC) ---
+# 1. --- Input Validation (1 optional date argument) ---
+# If omitted: at 00 UTC audit yesterday's completed day; at 06/12/18 UTC audit today.
 if [[ $# -gt 1 ]]; then
     echo "------------------------------------------------------------------"
     echo "ERROR: Too many arguments."
@@ -17,7 +19,14 @@ if [[ $# -gt 1 ]]; then
     exit 1
 fi
 
-TARGET_DATE="${1:-$(date -u +%Y%m%d)}"
+if [[ -n "${1:-}" ]]; then
+    TARGET_DATE="$1"
+elif [[ "${CURRENT_UTC_HOUR}" == "00" ]]; then
+    TARGET_DATE=$(date -u -d "yesterday" +%Y%m%d)
+else
+    TARGET_DATE=$(date -u +%Y%m%d)
+fi
+
 # Normalize YYYY-MM-DD to YYYYMMDD if needed
 TARGET_DATE_CLEAN="${TARGET_DATE//-/}"
 
@@ -27,19 +36,17 @@ if [[ ! "$TARGET_DATE_CLEAN" =~ ^[0-9]{8}$ ]]; then
 fi
 
 # 2. --- Environment & Output Paths ---
-# Adjust base output directory for your WCOSS2 filesystem
 BASE_OUT_DIR="${ARGO_OUT_DIR:-/lfs/h2/emc/couple/noscrub/santha.akella/RTOFS_OM/v2.5/obs_counts/Argo}"
 DAILY_OUT_DIR="${BASE_OUT_DIR}/${TARGET_DATE_CLEAN}"
 mkdir -p "${DAILY_OUT_DIR}"
 
-# Load WCOSS2 Python environment (adjust module name if using a custom conda/ve)
 module load intel ve/rtofs >/dev/null 2>&1 || true
 
-# Check current UTC hour (00 runs map + time series; 06/12/18 update counts only)
-CURRENT_UTC_HOUR=$(date -u +%H)
+# Run timestamp (YYYYMMDDHH in UTC) for CSV naming/stamping
+RUN_STAMP_UTC=$(date -u +%Y%m%d%H)
 
 echo "------------------------------------------------"
-echo ">>> ARGO PROFILE AUDIT FOR: ${TARGET_DATE_CLEAN} (Run Hour: ${CURRENT_UTC_HOUR} UTC)"
+echo ">>> ARGO PROFILE AUDIT FOR OBS DATE: ${TARGET_DATE_CLEAN} (Run: ${RUN_STAMP_UTC} UTC)"
 echo ">>> OUTPUT DIR: ${DAILY_OUT_DIR}"
 echo "------------------------------------------------"
 
@@ -47,14 +54,15 @@ echo "------------------------------------------------"
 python3 "${SCRIPT_DIR}/fetch_argo_profiles_gts.py" \
     --date "${TARGET_DATE_CLEAN}" \
     --out-dir "${DAILY_OUT_DIR}" \
-    --utc-hour "${CURRENT_UTC_HOUR}"
+    --utc-hour "${CURRENT_UTC_HOUR}" \
+    --run-stamp "${RUN_STAMP_UTC}"
 
 # 4. --- Run Time-Series Plotter (00 UTC Only) ---
 if [[ "${CURRENT_UTC_HOUR}" == "00" ]]; then
     echo ">>> 00 UTC detected: Updating daily time-series plot..."
     python3 "${SCRIPT_DIR}/plot_argo_gts_timeseries.py" \
         --base-dir "${BASE_OUT_DIR}" \
-        --out-file "${BASE_OUT_DIR}/argo_daily_timeseries.png"
+        --out-file "${BASE_OUT_DIR}/argo_gts_daily_timeseries.png"
 fi
 
 echo "------------------------------------------------"

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
 fetch_argo_profiles_gts.py
-Fetches Argo profile index records for a given UTC date from the Ifremer GDAC
-using Python stdlib urllib.request with exponential backoff retries, outputs a
-timestamped summary CSV (argo_counts_YYYYMMDDHH.csv), and generates a 4-panel
-global map at 00 UTC.
+Fetches Argo profile index records for a given UTC observation date from the
+Ifremer GDAC using Python stdlib urllib.request with exponential backoff retries,
+outputs a timestamped summary CSV (argo_counts_<run_stamp>.csv), and generates
+a 4-panel global map at 00 UTC.
 """
 
 import argparse
@@ -146,11 +146,17 @@ def fetch_and_clean_argo_profiles(
     return df
 
 
-def write_summary_csv(df: pd.DataFrame, yyyymmdd: str, utc_hour: str, out_dir: str) -> str:
-    """Writes a CSV containing per-DAC counts and a TOTAL row stamped with YYYYMMDDHH."""
+def write_summary_csv(
+    df: pd.DataFrame,
+    yyyymmdd: str,
+    utc_hour: str,
+    out_dir: str,
+    run_stamp: str | None = None,
+) -> str:
+    """Writes a CSV containing per-DAC counts and a TOTAL row stamped with run YYYYMMDDHH."""
     hh = str(utc_hour).zfill(2)
-    yyyymmddhh = f"{yyyymmdd}{hh}"
-    date_hour_iso = f"{yyyymmdd[:4]}-{yyyymmdd[4:6]}-{yyyymmdd[6:8]} {hh}:00:00"
+    stamp = run_stamp.strip() if (run_stamp and len(run_stamp.strip()) == 10) else f"{yyyymmdd}{hh}"
+    run_dt_iso = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]} {stamp[8:10]}:00:00"
 
     if df.empty:
         summary = pd.DataFrame(columns=["date", "dac", "bulletin_header", "profile_count"])
@@ -161,20 +167,20 @@ def write_summary_csv(df: pd.DataFrame, yyyymmdd: str, utc_hour: str, out_dir: s
             .reset_index(name="profile_count")
             .sort_values("profile_count", ascending=False)
         )
-        summary.insert(0, "date", date_hour_iso)
+        summary.insert(0, "date", run_dt_iso)
 
     total_row = pd.DataFrame([{
-        "date": date_hour_iso,
+        "date": run_dt_iso,
         "dac": "TOTAL",
         "bulletin_header": "ALL",
         "profile_count": int(len(df)),
     }])
     summary = pd.concat([total_row, summary], ignore_index=True)
 
-    csv_path = os.path.join(out_dir, f"argo_counts_{yyyymmddhh}.csv")
+    csv_path = os.path.join(out_dir, f"argo_counts_{stamp}.csv")
     summary.to_csv(csv_path, index=False)
 
-    print(f"Profiles validated on {date_hour_iso} UTC: {len(df)}")
+    print(f"Profiles validated for obs_date {yyyymmdd} (run {run_dt_iso} UTC): {len(df)}")
     print(summary.to_string(index=False))
     print(f"Saved summary CSV: {csv_path}")
     return csv_path
@@ -273,9 +279,10 @@ def plot_global_map(df: pd.DataFrame, yyyymmdd: str, out_dir: str, cmap_name: st
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Audit Argo global profile counts.")
-    parser.add_argument("--date", default=None, help="Target date (YYYYMMDD or YYYY-MM-DD). Defaults to today UTC.")
+    parser.add_argument("--date", default=None, help="Target observation date (YYYYMMDD or YYYY-MM-DD). Defaults to today UTC.")
     parser.add_argument("--out-dir", required=True, help="Output directory for CSV and map.")
     parser.add_argument("--utc-hour", default=None, help="Current UTC hour (00-23). Map plots only when '00'.")
+    parser.add_argument("--run-stamp", default=None, help="Run timestamp YYYYMMDDHH UTC for CSV filename and date column.")
     args = parser.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -283,7 +290,7 @@ def main() -> None:
     utc_hour = str(args.utc_hour if args.utc_hour is not None else datetime.now(timezone.utc).strftime("%H")).zfill(2)
 
     df = fetch_and_clean_argo_profiles(yyyymmdd)
-    write_summary_csv(df, yyyymmdd, utc_hour, args.out_dir)
+    write_summary_csv(df, yyyymmdd, utc_hour, args.out_dir, run_stamp=args.run_stamp)
 
     if utc_hour == "00":
         plot_global_map(df, yyyymmdd, args.out_dir)

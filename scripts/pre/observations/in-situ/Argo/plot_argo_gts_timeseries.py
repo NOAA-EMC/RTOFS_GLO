@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 plot_argo_gts_timeseries.py
-Aggregates daily argo_counts_YYYYMMDDHH.csv files (taking the latest UTC cycle
-available for each date) and generates a daily time-series chart.
+Aggregates daily argo_counts_YYYYMMDDHH.csv files across YYYYMMDD subfolders
+(grouping by folder observation date and taking the latest run timestamp per
+observation day) and generates a 2-panel daily time-series chart.
 """
 
 import argparse
@@ -35,6 +36,8 @@ def main() -> None:
         try:
             df = pd.read_csv(path)
             if not df.empty:
+                folder_date = os.path.basename(os.path.dirname(path))
+                df["obs_day"] = pd.to_datetime(folder_date, format="%Y%m%d", errors="coerce")
                 frames.append(df)
         except Exception as exc:
             print(f"Skipping unreadable file {path}: {exc}")
@@ -45,29 +48,28 @@ def main() -> None:
 
     all_df = pd.concat(frames, ignore_index=True)
     all_df["timestamp"] = pd.to_datetime(all_df["date"], errors="coerce")
-    all_df = all_df.dropna(subset=["timestamp"]).sort_values("timestamp")
-    all_df["day"] = all_df["timestamp"].dt.floor("D")
+    all_df = all_df.dropna(subset=["timestamp", "obs_day"]).sort_values("timestamp")
 
-    # Keep only the most recent N days
-    unique_days = sorted(all_df["day"].unique())
+    # Keep only the most recent N observation days
+    unique_days = sorted(all_df["obs_day"].unique())
     if len(unique_days) > args.days:
         cutoff = unique_days[-args.days]
-        all_df = all_df[all_df["day"] >= cutoff]
+        all_df = all_df[all_df["obs_day"] >= cutoff]
 
-    # Split TOTAL vs individual DACs (keep latest UTC cycle per day)
+    # Split TOTAL vs individual DACs (keep latest run snapshot per observation day)
     total_df = (
         all_df[all_df["dac"] == "TOTAL"]
-        .drop_duplicates(subset=["day"], keep="last")
-        .sort_values("day")
+        .drop_duplicates(subset=["obs_day"], keep="last")
+        .sort_values("obs_day")
     )
 
     dac_df = all_df[all_df["dac"] != "TOTAL"].copy()
-    dac_df = dac_df.drop_duplicates(subset=["day", "dac"], keep="last")
+    dac_df = dac_df.drop_duplicates(subset=["obs_day", "dac"], keep="last")
     dac_df["dac_label"] = dac_df["dac"].str.upper() + " (" + dac_df["bulletin_header"].fillna("N/A") + ")"
 
     pivot_dac = (
         dac_df.pivot_table(
-            index="day",
+            index="obs_day",
             columns="dac_label",
             values="profile_count",
             aggfunc="last",
@@ -91,7 +93,7 @@ def main() -> None:
 
     # Top Panel: Total Profiles
     ax_tot.plot(
-        total_df["day"],
+        total_df["obs_day"],
         total_df["profile_count"],
         color="#1B4F72",
         marker="o",
@@ -99,7 +101,7 @@ def main() -> None:
         markersize=5,
         label="Total Global Profiles",
     )
-    ax_tot.fill_between(total_df["day"], total_df["profile_count"], color="#1B4F72", alpha=0.12)
+    ax_tot.fill_between(total_df["obs_day"], total_df["profile_count"], color="#1B4F72", alpha=0.12)
     ax_tot.set_ylabel("Total Profiles / Day", fontsize=11, fontweight="bold")
     ax_tot.set_title("Daily Argo Profile Counts — Global Total & By DAC", fontsize=14, fontweight="bold")
     ax_tot.grid(True, linestyle="--", alpha=0.5)
@@ -119,7 +121,7 @@ def main() -> None:
         )
 
     ax_dac.set_ylabel("Profiles / Day by DAC", fontsize=11, fontweight="bold")
-    ax_dac.set_xlabel("Date (UTC)", fontsize=11, fontweight="bold")
+    ax_dac.set_xlabel("Observation Date (UTC)", fontsize=11, fontweight="bold")
     ax_dac.grid(True, linestyle="--", alpha=0.5)
     ax_dac.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), frameon=True, title="DAC (Bulletin)")
 
