@@ -119,7 +119,7 @@ if [[ -f "${PLOT_SCRIPT}" ]]; then
     echo ">>> Loading Python environment for plotting..."
     # Ensure clean state and load required WCOSS2 modules
     module reset
-    module load intel ve/hafs || echo "WARNING: Failed to load ve/hafs modules."
+    module load intel ve/rtofs || echo "WARNING: Failed to load ve/rtofs modules."
 
     echo ">>> Generating Time Series Plots..."
     # Add or remove platforms here as needed (case-insensitive)
@@ -129,6 +129,12 @@ if [[ -f "${PLOT_SCRIPT}" ]]; then
 else
     echo "FATAL ERROR: Plotting script not found at ${PLOT_SCRIPT}. Skipping plots."
     exit 11
+fi
+
+ARCHIVE_SCRIPT="${SCRIPT_DIR}/archive_obs_stat_hpss.sh"
+if [[ -f "${ARCHIVE_SCRIPT}" ]]; then
+    echo ">>> Submitting HPSS archival job for ${rtofs_date}..."
+    "${ARCHIVE_SCRIPT}" "${rtofs_date}" || echo "WARNING: HPSS archive submission failed."
 fi
 
 echo "------------------------------------------------"
