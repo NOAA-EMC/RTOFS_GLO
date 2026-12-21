@@ -14,15 +14,19 @@ if(CMAKE_Fortran_COMPILER_ID MATCHES "^(Intel)$")
   set(CMAKE_Fortran_FLAGS "${CMAKE_Fortran_FLAGS} ${HYCOM_INTEL_FLAGS}")
 endif()
 
-# Executable targets
-add_executable(check_hycom_archive_bathymetry 
+# Shared utility library (avoids duplicate compilation across targets)
+add_library(hycom_io_utils STATIC
     hycom_io_utils.F90
+)
+target_link_libraries(hycom_io_utils PUBLIC netcdff netcdf)
+
+# Executable targets
+add_executable(check_hycom_archive_bathymetry
     check_hycom_archive_bathymetry.F90
 )
-target_link_libraries(check_hycom_archive_bathymetry PRIVATE netcdff netcdf)
+target_link_libraries(check_hycom_archive_bathymetry PRIVATE hycom_io_utils)
 
 add_executable(archv2mom6z
-    hycom_io_utils.F90
     archv2mom6z.F90
 )
-target_link_libraries(archv2mom6z PRIVATE netcdff netcdf)
+target_link_libraries(archv2mom6z PRIVATE hycom_io_utils)
