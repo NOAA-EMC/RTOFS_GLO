@@ -81,7 +81,7 @@ ml intel ve/rtofs
   --anom-nc /lfs/h2/emc/stmp/santha.akella/test_init/work_dir/depth_anom.nc
 ```
 
-Verified on `rtofs.20261223` (`t00z.n00`): `dz` column conservation reached `max |sum(dz) - (depth+ssh)| = 2.44e-4 m` across `8,954,556` wet columns with `0` land-mask mismatches; `temp` floored `70,112` wet cells to `-2.0` °C (from `-6.17673` °C raw min).
+Verified on `rtofs.20261223` (`t00z.n00`): `dz` column conservation reached `max |sum(dz) - (depth+ssh)| = 2.44e-4 m` across `8,954,556` wet columns with `0` land-mask mismatches; `temp` floored `70,113` wet cells to `-2.0` °C (from `-6.17673` °C raw min).
 
 Planned future extension: transport-conserving staggered `u`/`v` remapping (`u + ubaro`, `v + vbaro`) is not yet wired into `archv2mom6z.F90`.
 
