@@ -1,8 +1,8 @@
 ! ==============================================================================
 ! Module: hycom_io_utils
 ! Description: Utility routines for reading/writing HYCOM (archive/depth) files:
-! - (b-file) metadata & record lookup, (a-file) direct-access, grid mappers,
-!   smooth/itype validation helpers, and NetCDF diagnostics/extractors.
+!              .b metadata and record lookup, direct-access .a I/O, MOM6 grid
+!              mapping, smooth/itype validation, z* thicknesses, and NetCDF I/O.
 ! ==============================================================================
 
 module hycom_io_utils
@@ -13,19 +13,27 @@ module hycom_io_utils
             write_da_record, write_depth_b, write_anom_nc, &
             find_archv_record, read_depths_z_levels, &
             map_h_drop_top_row, write_ssh_nc, &
-            validate_smooth_itype, log_smooth_itype_context
+            validate_smooth_itype, log_smooth_itype_context, &
+            compute_zstar_interfaces, compute_zstar_dz, write_dz_nc
 
 contains
 
   ! ----------------------------------------------------------------------------
   ! Subroutine: validate_smooth_itype
+  ! Description: Validates CLI/config values for smooth and itype and emits
+  !              actionable messages matching HYCOM conventions.
+  ! Procedure:
+  !   - Check smooth in {0, 1} (0=F, 1=T) and itype in {0..3}
+  !   - Abort on invalid values when strict_exit=.true., else default & warn
+  !   - Log validated configuration when inputs are already valid
   ! ----------------------------------------------------------------------------
   subroutine validate_smooth_itype(smooth, itype, strict_exit)
-    integer, intent(inout)        :: smooth, itype
-    logical, intent(in), optional :: strict_exit
+    integer, intent(inout)        :: smooth, itype ! smoothing & interp flags
+    logical, intent(in), optional :: strict_exit ! abort on invalid flags
 
-    logical :: do_exit
-    integer :: orig_smooth, orig_itype
+    logical :: do_exit     ! resolved strict-exit behavior
+    integer :: orig_smooth ! incoming smooth value
+    integer :: orig_itype  ! incoming itype value
 
     do_exit = .true.
     if (present(strict_exit)) do_exit = strict_exit
@@ -64,12 +72,20 @@ contains
 
   ! ----------------------------------------------------------------------------
   ! Subroutine: log_smooth_itype_context
+  ! Description: Prints context-aware guidance on how smooth and itype apply
+  !              to 2D ssh, 3D z* dz/h, and other requested variables.
+  ! Procedure:
+  !   - Format human-readable descriptions for smooth and itype
+  !   - Emit variable-specific applicability notes to stdout
   ! ----------------------------------------------------------------------------
   subroutine log_smooth_itype_context(varname, smooth, itype)
-    character(len=*), intent(in) :: varname
-    integer,          intent(in) :: smooth, itype
+    character(len=*), intent(in) :: varname ! requested variable name
+    integer,          intent(in) :: smooth  ! smoothing flag (0=F, 1=T)
+    integer,          intent(in) :: itype   ! interpolation type (0..3)
 
-    character(len=32) :: vname, smooth_desc, itype_desc
+    character(len=32) :: vname       ! trimmed variable name
+    character(len=32) :: smooth_desc ! text summary of smooth
+    character(len=32) :: itype_desc  ! text summary of itype
 
     vname = adjustl(varname)
 
@@ -116,13 +132,18 @@ contains
 
   ! ----------------------------------------------------------------------------
   ! Subroutine: open_da_file
+  ! Description: Opens a direct-access unformatted HYCOM binary file.
+  ! Procedure:
+  !   - Open with explicit record length recl=file_recl
+  !   - Report diagnostics and exit(3) on failure
   ! ----------------------------------------------------------------------------
   subroutine open_da_file(iunit, filename, file_status, file_recl)
-    integer, intent(in)          :: iunit
-    character(len=*), intent(in) :: filename
-    character(len=*), intent(in) :: file_status
-    integer, intent(in)          :: file_recl
-    integer                      :: ios
+    integer, intent(in)          :: iunit       ! Fortran unit number
+    character(len=*), intent(in) :: filename    ! path to .a file
+    character(len=*), intent(in) :: file_status ! 'old' or 'replace'
+    integer, intent(in)          :: file_recl   ! direct-access record length
+
+    integer :: ios ! open status code
 
     open(unit=iunit, file=filename, form='unformatted', status=file_status, &
          access='direct', recl=file_recl, iostat=ios)
@@ -137,12 +158,19 @@ contains
 
   ! ----------------------------------------------------------------------------
   ! Subroutine: read_da_record
+  ! Description: Reads one 2D direct-access record from an open .a unit.
+  ! Procedure:
+  !   - Read record krec into array a(idm, jdm)
+  !   - Abort with exit(4) if the read fails
   ! ----------------------------------------------------------------------------
   subroutine read_da_record(a, idm, jdm, krec, iunit, filename)
-    integer, intent(in)          :: idm, jdm, krec, iunit
-    real, intent(out)            :: a(idm, jdm)
-    character(len=*), intent(in) :: filename
-    integer                      :: ios
+    integer, intent(in)          :: idm, jdm  ! horizontal array dimensions
+    integer, intent(in)          :: krec      ! 1-based record index
+    integer, intent(in)          :: iunit     ! open Fortran unit
+    real, intent(out)            :: a(idm, jdm) ! output 2D field
+    character(len=*), intent(in) :: filename  ! source path for error logs
+
+    integer :: ios ! read status code
 
     read(iunit, rec=krec, iostat=ios) a
     if (ios /= 0) then
@@ -153,12 +181,21 @@ contains
 
   ! ----------------------------------------------------------------------------
   ! Subroutine: write_da_record
+  ! Description: Writes one 2D direct-access record with optional HYCOM padding.
+  ! Procedure:
+  !   - Write a directly if npad == 0, else append pad(1:npad) filled with spval
+  !   - Abort with exit(4) on write error
   ! ----------------------------------------------------------------------------
   subroutine write_da_record(a, idm, jdm, krec, iunit, npad, spval)
-    integer, intent(in) :: idm, jdm, krec, iunit, npad
-    real, intent(in)    :: a(idm, jdm), spval
-    real                :: pad(4096)
-    integer             :: ios
+    integer, intent(in) :: idm, jdm ! horizontal array dimensions
+    integer, intent(in) :: krec     ! 1-based record index
+    integer, intent(in) :: iunit    ! open Fortran unit
+    integer, intent(in) :: npad     ! trailing padding words
+    real, intent(in)    :: a(idm, jdm) ! 2D array to write
+    real, intent(in)    :: spval    ! HYCOM fill value for padding
+
+    real    :: pad(4096) ! scratch padding buffer
+    integer :: ios       ! write status code
 
     if (npad == 0) then
       write(iunit, rec=krec, iostat=ios) a
@@ -175,12 +212,17 @@ contains
 
   ! ----------------------------------------------------------------------------
   ! Subroutine: write_depth_b
+  ! Description: Clones a bathymetry .b header and updates min/max depth line.
+  ! Procedure:
+  !   - Copy first 5 header lines from orig_b to corr_b
+  !   - Append updated min,max depth summary line and close units
   ! ----------------------------------------------------------------------------
   subroutine write_depth_b(orig_b, corr_b, dmin, dmax)
-    character(len=*), intent(in) :: orig_b, corr_b
-    real, intent(in)             :: dmin, dmax
-    integer                      :: ios, k, u_orig, u_corr
-    character(len=240)           :: cline
+    character(len=*), intent(in) :: orig_b, corr_b ! input/output .b paths
+    real, intent(in)             :: dmin, dmax       ! corrected depth extrema
+
+    integer            :: ios, k, u_orig, u_corr ! status, loop index & units
+    character(len=240) :: cline                  ! scratch header line
 
     open(newunit=u_orig, file=orig_b, form='formatted', status='old', iostat=ios)
     if (ios /= 0) then
@@ -207,15 +249,22 @@ contains
 
   ! ----------------------------------------------------------------------------
   ! Subroutine: write_anom_nc
+  ! Description: Writes bathymetry anomaly diagnostics to a 64-bit NetCDF file.
+  ! Procedure:
+  !   - Define nx, ny dimensions and depth_anom, depth_orig, depth_corr variables
+  !   - Attach _FillValue, units, and long_name metadata
+  !   - Write arrays and close file
   ! ----------------------------------------------------------------------------
   subroutine write_anom_nc(nc_filename, idm, jdm, anom, depth_orig, depth_corr, spval)
-    character(len=*), intent(in) :: nc_filename
-    integer, intent(in)          :: idm, jdm
-    real, intent(in)             :: anom(idm, jdm), depth_orig(idm, jdm), depth_corr(idm, jdm)
-    real, intent(in)             :: spval
+    character(len=*), intent(in) :: nc_filename                    ! output .nc path
+    integer, intent(in)          :: idm, jdm                       ! grid dimensions
+    real, intent(in)             :: anom(idm, jdm)                 ! depth anomaly (m)
+    real, intent(in)             :: depth_orig(idm, jdm)           ! original depth (m)
+    real, intent(in)             :: depth_corr(idm, jdm)           ! corrected depth (m)
+    real, intent(in)             :: spval                          ! NetCDF fill value
 
-    integer :: ncid, dimids(2), nx_dimid, ny_dimid
-    integer :: varid_anom, varid_orig, varid_corr
+    integer :: ncid, dimids(2), nx_dimid, ny_dimid ! NetCDF IDs
+    integer :: varid_anom, varid_orig, varid_corr   ! variable IDs
 
     call check_nc(nf90_create(trim(nc_filename), ior(nf90_clobber, nf90_64bit_offset), ncid))
 
@@ -247,8 +296,15 @@ contains
     call check_nc(nf90_close(ncid))
   end subroutine write_anom_nc
 
+  ! ----------------------------------------------------------------------------
+  ! Subroutine: check_nc
+  ! Description: Checks NetCDF return status and aborts with message on error.
+  ! Procedure:
+  !   - Compare status against nf90_noerr and print strerror if non-zero
+  ! ----------------------------------------------------------------------------
   subroutine check_nc(status)
-    integer, intent(in) :: status
+    integer, intent(in) :: status ! NetCDF API return code
+
     if (status /= nf90_noerr) then
       write(6,*) 'NetCDF Error: ', trim(nf90_strerror(status))
       call exit(5)
@@ -257,15 +313,22 @@ contains
 
   ! ----------------------------------------------------------------------------
   ! Subroutine: read_archv_meta
+  ! Description: Parses HYCOM archive .b metadata for grid and layer counts.
+  ! Procedure:
+  !   - Read header and iexpt/yrflag/idm/jdm records
+  !   - Infer nsurf, nlay, and kdm from thknss record spacing
   ! ----------------------------------------------------------------------------
   subroutine read_archv_meta(filename_b, iexpt, yrflag, idm, jdm, kdm, nsurf, nlay, thbase, sigma, time)
-    character(len=*), intent(in)  :: filename_b
-    integer, intent(out)          :: iexpt, yrflag, idm, jdm, kdm, nsurf, nlay
-    real, intent(out)             :: thbase, sigma(99), time
+    character(len=*), intent(in)  :: filename_b         ! archive .b path
+    integer, intent(out)          :: iexpt, yrflag      ! experiment & calendar flags
+    integer, intent(out)          :: idm, jdm, kdm      ! horizontal & vertical sizes
+    integer, intent(out)          :: nsurf, nlay        ! surface & per-layer record counts
+    real, intent(out)             :: thbase, sigma(99)  ! reference & sigma arrays
+    real, intent(out)             :: time               ! model time scalar
 
-    integer            :: ios, k, l, unit_b
-    character(len=6)   :: cvarin
-    character(len=240) :: cline
+    integer            :: ios, k, l, unit_b ! status, loop counters & file unit
+    character(len=6)   :: cvarin            ! expected header keyword
+    character(len=240) :: cline             ! scratch .b line
 
     thbase = 0.0
     sigma  = 0.0
@@ -344,19 +407,22 @@ contains
 
   ! ----------------------------------------------------------------------------
   ! Subroutine: find_archv_record
-  ! Description: Finds the 1-based direct-access record index in archv.a for a
-  !              field using the companion .b file, counting only after the
-  !              'field ... time step' header line.
+  ! Description: Finds the 1-based direct-access record index in archv.a for
+  !              a field using the companion .b file.
+  ! Procedure:
+  !   - Skip header lines until the 'field ... time step' table header
+  !   - Count data records with '=' and match trimmed field_name
   ! ----------------------------------------------------------------------------
   subroutine find_archv_record(filename_b, field_name, krec_out, found)
-    character(len=*), intent(in)  :: filename_b, field_name
-    integer,          intent(out) :: krec_out
-    logical,          intent(out) :: found
+    character(len=*), intent(in)  :: filename_b ! archive .b path
+    character(len=*), intent(in)  :: field_name ! target 8-char record name
+    integer,          intent(out) :: krec_out   ! 1-based record number
+    logical,          intent(out) :: found      ! true if record matched
 
-    integer            :: unit_b, ios, irec, eq_pos
-    character(len=240) :: cline
-    character(len=8)   :: target_name, rec_name
-    logical            :: in_records
+    integer            :: unit_b, ios, irec, eq_pos ! unit, status, counter & '=' index
+    character(len=240) :: cline                     ! scratch .b line
+    character(len=8)   :: target_name, rec_name     ! normalized field names
+    logical            :: in_records                ! true once data table begins
 
     found = .false.
     krec_out = 0
@@ -396,15 +462,19 @@ contains
 
   ! ----------------------------------------------------------------------------
   ! Subroutine: read_depths_z_levels
+  ! Description: Reads kz and target z cell-center levels from depths_in.
+  ! Procedure:
+  !   - Skip blank lines and any legacy 'smooth' or 'itype' entries
+  !   - Parse kz from the 'kz' line, then allocate and read kz depth values
   ! ----------------------------------------------------------------------------
   subroutine read_depths_z_levels(filename, kz, z_levels)
-    character(len=*), intent(in)   :: filename
-    integer,          intent(out)  :: kz
-    real, allocatable, intent(out) :: z_levels(:)
+    character(len=*), intent(in)   :: filename    ! target depths config path
+    integer,          intent(out)  :: kz          ! number of target z levels
+    real, allocatable, intent(out) :: z_levels(:) ! cell-center depths (m)
 
-    integer            :: unit_z, ios, k, idx
-    character(len=240) :: cline
-    real               :: zval
+    integer            :: unit_z, ios, k, idx ! unit, status & loop indices
+    character(len=240) :: cline               ! scratch config line
+    real               :: zval                ! parsed depth value
 
     kz = 0
     open(newunit=unit_z, file=filename, form='formatted', status='old', iostat=ios)
@@ -454,21 +524,29 @@ contains
 
   ! ----------------------------------------------------------------------------
   ! Subroutine: map_h_drop_top_row
+  ! Description: Maps HYCOM h-grid (idm, jdm) to MOM6 symmetric tripole h-grid
+  !              (idm, jdm-1), matching h2m_p (mto = jdm - 1) by keeping rows
+  !              1..jdm-1 and dropping the northernmost seam row j = jdm.
+  ! Procedure:
+  !   - Loop j = 1, jdm - 1 and i = 1, idm
+  !   - Copy valid wet cells, else write spval
   ! ----------------------------------------------------------------------------
   subroutine map_h_drop_top_row(fld_in, depth_in, idm, jdm, spval, fld_out)
-    integer, intent(in)  :: idm, jdm
-    real,    intent(in)  :: fld_in(idm, jdm), depth_in(idm, jdm), spval
-    real,    intent(out) :: fld_out(idm, jdm - 1)
+    integer, intent(in)  :: idm, jdm                 ! HYCOM grid dimensions
+    real,    intent(in)  :: fld_in(idm, jdm)         ! input HYCOM h-grid field
+    real,    intent(in)  :: depth_in(idm, jdm)       ! static bathymetry (m)
+    real,    intent(in)  :: spval                    ! HYCOM missing/fill value
+    real,    intent(out) :: fld_out(idm, jdm - 1)    ! output MOM6 h-grid field
 
-    integer :: i, j
+    integer :: i, j ! grid indices
 
-    do j = 2, jdm
+    do j = 1, jdm - 1
       do i = 1, idm
         if (depth_in(i, j) > 0.0 .and. depth_in(i, j) < 0.5 * spval .and. &
             fld_in(i, j) < 0.5 * spval) then
-          fld_out(i, j - 1) = fld_in(i, j)
+          fld_out(i, j) = fld_in(i, j)
         else
-          fld_out(i, j - 1) = spval
+          fld_out(i, j) = spval
         end if
       end do
     end do
@@ -476,17 +554,24 @@ contains
 
   ! ----------------------------------------------------------------------------
   ! Subroutine: write_ssh_nc
+  ! Description: Writes 64-bit offset single-variable SSH NetCDF with NF90_FILL,
+  !              _FillValue, and missing_value on (xh, yh, Time).
+  ! Procedure:
+  !   - Create 64-bit offset file with NF90_NOFILL create flag and define dims
+  !   - Define Time and ssh with explicit fill metadata
+  !   - Write time scalar and 2D slab in a single call, then close
   ! ----------------------------------------------------------------------------
   subroutine write_ssh_nc(nc_filename, nx, ny, ssh_out, time_days, fill_val)
-    character(len=*), intent(in) :: nc_filename
-    integer,          intent(in) :: nx, ny
-    real,             intent(in) :: ssh_out(nx, ny), fill_val
-    double precision, intent(in) :: time_days
+    character(len=*), intent(in) :: nc_filename      ! output NetCDF path
+    integer,          intent(in) :: nx, ny           ! output grid dimensions
+    real,             intent(in) :: ssh_out(nx, ny)  ! sea surface height (m)
+    real,             intent(in) :: fill_val         ! NetCDF fill/missing value
+    double precision, intent(in) :: time_days        ! archive timestamp (days)
 
-    integer          :: ncid, dimids(3), xh_dimid, yh_dimid, time_dimid
-    integer          :: varid_ssh, varid_time
-    integer          :: start3(3), count3(3)
-    double precision :: tvec(1)
+    integer          :: ncid, dimids(3), xh_dimid, yh_dimid, time_dimid ! NetCDF IDs
+    integer          :: varid_ssh, varid_time                           ! variable IDs
+    integer          :: start3(3), count3(3)                            ! hyperslab bounds
+    double precision :: tvec(1)                                         ! time record buffer
 
     call check_nc(nf90_create(trim(nc_filename), &
                   ior(nf90_clobber, ior(nf90_64bit_offset, nf90_nofill)), ncid))
@@ -518,5 +603,144 @@ contains
 
     call check_nc(nf90_close(ncid))
   end subroutine write_ssh_nc
+
+  ! ----------------------------------------------------------------------------
+  ! Subroutine: compute_zstar_interfaces
+  ! Description: Builds kz+1 interface depths from kz cell-center z_levels.
+  ! Procedure:
+  !   - Anchor surface interface at z_if(1) = 0.0
+  !   - Interpolate interior interfaces as midpoints between adjacent centers
+  !   - Extrapolate bottom interface using the deepest cell spacing (with guard)
+  ! ----------------------------------------------------------------------------
+  subroutine compute_zstar_interfaces(kz, z_levels, z_if)
+    integer, intent(in)  :: kz           ! number of target z levels
+    real,    intent(in)  :: z_levels(kz) ! cell-center depths (m, positive down)
+    real,    intent(out) :: z_if(kz + 1) ! interface depths (m, kz+1)
+
+    integer :: k      ! vertical index
+    real    :: dz_bot ! bottom-cell thickness estimate (m)
+
+    z_if(1) = 0.0
+    do k = 1, kz - 1
+      z_if(k + 1) = 0.5 * (z_levels(k) + z_levels(k + 1))
+    end do
+    if (kz == 1) then
+      dz_bot = max(2.0 * z_levels(1), 1.0)
+    else
+      dz_bot = max(z_levels(kz) - z_levels(kz - 1), 0.1)
+    end if
+    z_if(kz + 1) = max(z_levels(kz) + 0.5 * dz_bot, z_if(kz))
+
+  end subroutine compute_zstar_interfaces
+
+  ! ----------------------------------------------------------------------------
+  ! Subroutine: compute_zstar_dz
+  ! Description: Computes SSH-coupled z* layer thicknesses dz(idm, jdm, kz)
+  !              with partial bottom steps so wet columns sum to depth + eta.
+  ! Procedure:
+  !   - Initialize all cells to spval
+  !   - For wet columns with valid eta_m, compute h_eff = depth + eta_m and
+  !     stretch factor s_star = h_eff / depth
+  !   - Clip stretched interfaces at h_eff so bottom layers take partial steps
+  ! ----------------------------------------------------------------------------
+  subroutine compute_zstar_dz(idm, jdm, kz, depth, eta_m, z_if, spval, dz)
+    integer, intent(in)  :: idm, jdm, kz     ! horizontal & vertical dims
+    real,    intent(in)  :: depth(idm, jdm)  ! static bathymetry (m)
+    real,    intent(in)  :: eta_m(idm, jdm)  ! sea surface height (m)
+    real,    intent(in)  :: z_if(kz + 1)     ! nominal interface depths (m)
+    real,    intent(in)  :: spval            ! HYCOM missing/fill value
+    real,    intent(out) :: dz(idm, jdm, kz) ! z* layer thicknesses (m)
+
+    integer :: i, j, k                    ! grid indices
+    real    :: h_eff, s_star, z_top, z_bot ! stretched column height, ratio & bounds
+
+    dz = spval
+    do j = 1, jdm
+      do i = 1, idm
+        if (depth(i, j) > 0.0 .and. depth(i, j) < 0.5 * spval .and. &
+            eta_m(i, j) < 0.5 * spval .and. eta_m(i, j) == eta_m(i, j)) then
+          h_eff = depth(i, j) + eta_m(i, j)
+          if (h_eff <= 0.0) h_eff = min(depth(i, j), 0.01)
+          s_star = h_eff / depth(i, j)
+
+!         do k = 1, kz
+!           z_top = min(z_if(k)     * s_star, h_eff)
+!           z_bot = min(z_if(k + 1) * s_star, h_eff)
+!           dz(i, j, k) = max(0.0, z_bot - z_top)
+!         end do
+
+          do k = 1, kz
+            z_top = min(z_if(k) * s_star, h_eff)
+            if (k == kz) then
+              z_bot = h_eff
+            else
+              z_bot = min(z_if(k + 1) * s_star, h_eff)
+            end if
+            dz(i, j, k) = max(0.0, z_bot - z_top)
+          end do
+        end if
+      end do
+    end do
+  end subroutine compute_zstar_dz
+
+  ! ----------------------------------------------------------------------------
+  ! Subroutine: write_dz_nc
+  ! Description: Writes 64-bit offset 3D z* thickness NetCDF (xh, yh, z_l, Time)
+  !              with NF90_FILL, _FillValue, and missing_value for ncview.
+  ! Procedure:
+  !   - Create 64-bit offset file with NF90_NOFILL create flag and define dims
+  !   - Define Time, z_l, and dz with explicit fill attributes
+  !   - Write coordinate vectors and single-call 3D slab, then close
+  ! ----------------------------------------------------------------------------
+  subroutine write_dz_nc(nc_filename, nx, ny, nz, dz_out, z_levels, time_days, fill_val)
+    character(len=*), intent(in) :: nc_filename      ! output NetCDF path
+    integer,          intent(in) :: nx, ny, nz       ! output grid dimensions
+    real,             intent(in) :: dz_out(nx, ny, nz) ! z* layer thicknesses (m)
+    real,             intent(in) :: z_levels(nz)     ! nominal z_l coordinates (m)
+    real,             intent(in) :: fill_val         ! NetCDF fill/missing value
+    double precision, intent(in) :: time_days        ! archive timestamp (days)
+
+    integer          :: ncid, dimids(4), xh_dimid, yh_dimid, zl_dimid, time_dimid ! NetCDF IDs
+    integer          :: varid_dz, varid_zl, varid_time                           ! variable IDs
+    integer          :: start4(4), count4(4)                                      ! hyperslab bounds
+    double precision :: tvec(1)                                                    ! time record buffer
+
+    call check_nc(nf90_create(trim(nc_filename), &
+                  ior(nf90_clobber, ior(nf90_64bit_offset, nf90_nofill)), ncid))
+
+    call check_nc(nf90_def_dim(ncid, 'xh', nx, xh_dimid))
+    call check_nc(nf90_def_dim(ncid, 'yh', ny, yh_dimid))
+    call check_nc(nf90_def_dim(ncid, 'z_l', nz, zl_dimid))
+    call check_nc(nf90_def_dim(ncid, 'Time', NF90_UNLIMITED, time_dimid))
+
+    call check_nc(nf90_def_var(ncid, 'Time', NF90_DOUBLE, (/ time_dimid /), varid_time))
+    call check_nc(nf90_put_att(ncid, varid_time, 'units', 'days'))
+    call check_nc(nf90_put_att(ncid, varid_time, 'cartesian_axis', 'T'))
+
+    call check_nc(nf90_def_var(ncid, 'z_l', NF90_FLOAT, (/ zl_dimid /), varid_zl))
+    call check_nc(nf90_put_att(ncid, varid_zl, 'units', 'm'))
+    call check_nc(nf90_put_att(ncid, varid_zl, 'positive', 'down'))
+    call check_nc(nf90_put_att(ncid, varid_zl, 'cartesian_axis', 'Z'))
+
+    dimids = (/ xh_dimid, yh_dimid, zl_dimid, time_dimid /)
+    call check_nc(nf90_def_var(ncid, 'dz', NF90_FLOAT, dimids, varid_dz))
+    call check_nc(nf90_def_var_fill(ncid, varid_dz, NF90_FILL, fill_val))
+    call check_nc(nf90_put_att(ncid, varid_dz, '_FillValue', fill_val))
+    call check_nc(nf90_put_att(ncid, varid_dz, 'missing_value', fill_val))
+    call check_nc(nf90_put_att(ncid, varid_dz, 'units', 'm'))
+    call check_nc(nf90_put_att(ncid, varid_dz, 'long_name', 'z* layer thickness with SSH adjustment'))
+
+    call check_nc(nf90_enddef(ncid))
+
+    tvec(1) = time_days
+    call check_nc(nf90_put_var(ncid, varid_time, tvec, start=(/ 1 /), count=(/ 1 /)))
+    call check_nc(nf90_put_var(ncid, varid_zl, z_levels))
+
+    start4 = (/ 1, 1, 1, 1 /)
+    count4 = (/ nx, ny, nz, 1 /)
+    call check_nc(nf90_put_var(ncid, varid_dz, dz_out, start=start4, count=count4))
+
+    call check_nc(nf90_close(ncid))
+  end subroutine write_dz_nc
 
 end module hycom_io_utils
