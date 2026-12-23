@@ -44,16 +44,18 @@ From `sorc/hycom_utils.fd/`, run `./build_all.sh` to install executables into `.
 check_hycom_archive_bathymetry <archv.a> <depth.a> <anom.a> [corrected_depth.a]
 ```
 
-### Extract `ssh`, `z*` `dz`, and Tracers (`temp`, `saln`)
+### Extract `ssh`, `z*` `dz`, Tracers (`temp`, `saln`), and Currents (`u`, `v`)
 
 ```bash
 archv2mom6z <var> <archv.a> <depth.a> <grid.a> <depths.in> <out.nc> [--smooth 0|1] [--itype 0..3] [--lowest-temp VAL]
 ```
 
-- `ssh`: Sea surface height in meters on `(xh, yh, Time)` (`4500 x 3297`).
-- `dz` (or `h`): SSH-coupled `z*` layer thicknesses in meters on `(xh, yh, z_l, Time)` (`4500 x 3297 x kz`).
-- `temp` (alias `tem`): Potential temperature (`degC`) conservatively remapped onto `z*` layers (`4500 x 3297 x kz`), with post-remap wet-cell flooring at `--lowest-temp` (default `-2.0` °C; non-conservative cold-bias safeguard).
-- `saln` (alias `sal`): Salinity (`psu`) conservatively remapped onto `z*` layers (`4500 x 3297 x kz`).
+- `ssh`: Sea surface height (m) on `(xh, yh, Time)` (`4500 x 3297`).
+- `dz` / `h`: SSH-coupled `z*` layer thicknesses (m) on `(xh, yh, z_l, Time)` (`4500 x 3297 x kz`).
+- `temp` (`tem`): `layer2c`-remapped potential temperature (`degC`) on `(xh, yh, z_l, Time)` with `--lowest-temp` floor (default `-2.0`).
+- `saln` (`sal`): `layer2c`-remapped salinity (`psu`) on `(xh, yh, z_l, Time)`.
+- `u`: Total zonal current (`m s-1`), `u-vel. + u_btrop` (`artype == 1`), face-averaged `dp`/`dz` remapped via `layer2c`, on `(xq, yh, z_l, Time)` (`4500 x 3297 x kz`).
+- `v`: Total meridional current (`m s-1`), `v-vel. + v_btrop` (`artype == 1`), face-averaged `dp`/`dz` remapped via `layer2c`, on `(xh, yq, z_l, Time)` (`4500 x 3297 x kz`).
 
 ### SSH & `z*` Coupling
 
@@ -120,5 +122,6 @@ Planned future extension: transport-conserving staggered `u`/`v` remapping (`u +
         +---> [temp, saln]: remap via layer2c onto z* dz -> remove top row
         |               -> floor temp < lowest-temp (default -2.0 C) -> write .nc
         |
-        +---> [u, v]: planned — transport-conserving staggered layer2c remapping (not yet wired)
+        +---> [u, v]: add u_btrop/v_btrop -> face-avg dp & dz -> remap via layer2c
+                        -> map_u/v_drop_top_row -> write .nc on (xq, yh) / (xh, yq)
 ```

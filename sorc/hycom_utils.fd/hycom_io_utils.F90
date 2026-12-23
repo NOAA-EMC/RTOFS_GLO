@@ -15,7 +15,9 @@ module hycom_io_utils
             map_h_drop_top_row, write_ssh_nc, &
             validate_smooth_itype, log_smooth_itype_context, &
             compute_zstar_interfaces, compute_zstar_dz, write_dz_nc, &
-            remap_column_layer2c, write_tracer_nc, find_archv_layer_record
+            remap_column_layer2c, write_tracer_nc, find_archv_layer_record, &
+            map_u_drop_top_row, map_v_drop_top_row, compute_face_thickness_3d, &
+            write_vel_nc
 
 contains
 
@@ -955,4 +957,211 @@ contains
 
     close(unit_b)
   end subroutine find_archv_layer_record
+
+  ! ----------------------------------------------------------------------------
+  ! Subroutine: map_u_drop_top_row
+  ! Description: Maps a 2D h-grid field onto staggered u-faces (xq, yh), rows 1..jdm-1.
+  ! Procedure:
+  !   - Wrap i periodically (im1 = i - 1, 1 -> idm) and drop northernmost seam row j = jdm
+  !   - Average when both adjacent wet cells are valid; fall back to a single valid wet cell
+  !   - Leave dry or non-finite faces at spval
+  ! ----------------------------------------------------------------------------
+  subroutine map_u_drop_top_row(fld, depth, idm, jdm, spval, fld_u)
+    integer, intent(in)  :: idm, jdm
+    real,    intent(in)  :: fld(idm, jdm), depth(idm, jdm), spval
+    real,    intent(out) :: fld_u(idm, jdm - 1)
+
+    integer :: i, j, im1
+    logical :: wet_c, wet_w
+
+    fld_u = spval
+    do j = 1, jdm - 1
+      do i = 1, idm
+        im1 = i - 1
+        if (im1 < 1) im1 = idm
+        wet_c = (depth(i, j) > 0.0 .and. depth(i, j) < 0.5 * spval .and. &
+                 fld(i, j) < 0.5 * spval .and. fld(i, j) == fld(i, j))
+        wet_w = (depth(im1, j) > 0.0 .and. depth(im1, j) < 0.5 * spval .and. &
+                 fld(im1, j) < 0.5 * spval .and. fld(im1, j) == fld(im1, j))
+        if (wet_c .and. wet_w) then
+          fld_u(i, j) = 0.5 * (fld(im1, j) + fld(i, j))
+        else if (wet_c) then
+          fld_u(i, j) = fld(i, j)
+        else if (wet_w) then
+          fld_u(i, j) = fld(im1, j)
+        end if
+      end do
+    end do
+  end subroutine map_u_drop_top_row
+
+  ! ----------------------------------------------------------------------------
+  ! Subroutine: map_v_drop_top_row
+  ! Description: Maps a 2D h-grid field onto staggered v-faces (xh, yq), rows 1..jdm-1.
+  ! Procedure:
+  !   - Use southern neighbor (i, j - 1) for j > 1 and drop northernmost seam row j = jdm
+  !   - Average when both adjacent wet cells are valid; fall back to a single valid wet cell
+  !   - Leave dry or non-finite faces at spval
+  ! ----------------------------------------------------------------------------
+  subroutine map_v_drop_top_row(fld, depth, idm, jdm, spval, fld_v)
+    integer, intent(in)  :: idm, jdm
+    real,    intent(in)  :: fld(idm, jdm), depth(idm, jdm), spval
+    real,    intent(out) :: fld_v(idm, jdm - 1)
+
+    integer :: i, j
+    logical :: wet_c, wet_s
+
+    fld_v = spval
+    do j = 1, jdm - 1
+      do i = 1, idm
+        wet_c = (depth(i, j) > 0.0 .and. depth(i, j) < 0.5 * spval .and. &
+                 fld(i, j) < 0.5 * spval .and. fld(i, j) == fld(i, j))
+        wet_s = .false.
+        if (j > 1) then
+          wet_s = (depth(i, j - 1) > 0.0 .and. depth(i, j - 1) < 0.5 * spval .and. &
+                   fld(i, j - 1) < 0.5 * spval .and. fld(i, j - 1) == fld(i, j - 1))
+        end if
+        if (wet_c .and. wet_s) then
+          fld_v(i, j) = 0.5 * (fld(i, j - 1) + fld(i, j))
+        else if (wet_c) then
+          fld_v(i, j) = fld(i, j)
+        else if (wet_s) then
+          fld_v(i, j) = fld(i, j - 1)
+        end if
+      end do
+    end do
+  end subroutine map_v_drop_top_row
+
+  ! ----------------------------------------------------------------------------
+  ! Subroutine: compute_face_thickness_3d
+  ! Description: Averages a 3D h-grid thickness field onto staggered u or v faces.
+  ! Procedure:
+  !   - For face U, average (i-1, j) and (i, j) with periodic wrap in i
+  !   - For face V, average (i, j-1) and (i, j) with j > 1
+  !   - Preserve single-sided wet faces and mark dry or non-finite faces with spval
+  ! ----------------------------------------------------------------------------
+  subroutine compute_face_thickness_3d(h_3d, depth, idm, jdm, nz, face, spval, h_face)
+    integer,          intent(in)  :: idm, jdm, nz
+    character(len=1), intent(in)  :: face
+    real,             intent(in)  :: h_3d(idm, jdm, nz), depth(idm, jdm), spval
+    real,             intent(out) :: h_face(idm, jdm, nz)
+
+    integer :: i, j, k, im1
+    real    :: h1, h2
+    logical :: w1, w2
+
+    h_face = 0.0
+    do k = 1, nz
+      do j = 1, jdm
+        do i = 1, idm
+          if (face == 'U' .or. face == 'u') then
+            im1 = i - 1
+            if (im1 < 1) im1 = idm
+            w1 = (depth(im1, j) > 0.0 .and. depth(im1, j) < 0.5 * spval .and. &
+                  h_3d(im1, j, k) < 0.5 * spval .and. h_3d(im1, j, k) == h_3d(im1, j, k))
+            w2 = (depth(i, j) > 0.0 .and. depth(i, j) < 0.5 * spval .and. &
+                  h_3d(i, j, k) < 0.5 * spval .and. h_3d(i, j, k) == h_3d(i, j, k))
+            h1 = merge(h_3d(im1, j, k), 0.0, w1)
+            h2 = merge(h_3d(i, j, k),   0.0, w2)
+            if (w1 .and. w2) then
+              h_face(i, j, k) = 0.5 * (h1 + h2)
+            else if (w1 .or. w2) then
+              h_face(i, j, k) = h1 + h2
+            else
+              h_face(i, j, k) = spval
+            end if
+          else
+            w1 = .false.
+            h1 = 0.0
+            if (j > 1) then
+              w1 = (depth(i, j - 1) > 0.0 .and. depth(i, j - 1) < 0.5 * spval .and. &
+                    h_3d(i, j - 1, k) < 0.5 * spval .and. h_3d(i, j - 1, k) == h_3d(i, j - 1, k))
+              if (w1) h1 = h_3d(i, j - 1, k)
+            end if
+            w2 = (depth(i, j) > 0.0 .and. depth(i, j) < 0.5 * spval .and. &
+                  h_3d(i, j, k) < 0.5 * spval .and. h_3d(i, j, k) == h_3d(i, j, k))
+            h2 = merge(h_3d(i, j, k), 0.0, w2)
+            if (w1 .and. w2) then
+              h_face(i, j, k) = 0.5 * (h1 + h2)
+            else if (w1 .or. w2) then
+              h_face(i, j, k) = h1 + h2
+            else
+              h_face(i, j, k) = spval
+            end if
+          end if
+        end do
+      end do
+    end do
+  end subroutine compute_face_thickness_3d
+
+  ! ----------------------------------------------------------------------------
+  ! Subroutine: write_vel_nc
+  ! Description: Writes a 64bit_offset NetCDF file for staggered u or v currents.
+  ! Procedure:
+  !   - Define (x_dim_name, y_dim_name, z_l, Time) with (xq, yh) for u or (xh, yq) for v
+  !   - Attach _FillValue, missing_value, and NF90_FILL_REAL for MOM6/ncview masking
+  !   - Write coordinate axes, Time, and remapped 3D velocity snapshot
+  ! ----------------------------------------------------------------------------
+  ! Subroutine: write_vel_nc
+  ! Description: Writes a 64bit_offset NetCDF file for staggered u or v currents.
+  ! Procedure:
+  !   - Define (x_dim_name, y_dim_name, z_l, Time) with (xq, yh) for u or (xh, yq) for v
+  !   - Attach _FillValue, missing_value, and NF90_FILL_REAL for MOM6/ncview masking
+  !   - Write coordinate axes, Time, and remapped 3D velocity snapshot
+  subroutine write_vel_nc(out_nc, var_name, x_dim_name, y_dim_name, nx, ny, nz, &
+                          vel, z_levels, time_val, fill_val)
+    use netcdf
+    character(len=*), intent(in) :: out_nc, var_name, x_dim_name, y_dim_name
+    integer,          intent(in) :: nx, ny, nz
+    real,             intent(in) :: vel(nx, ny, nz), z_levels(nz), fill_val
+    double precision, intent(in) :: time_val
+
+    integer :: ncid, dim_x, dim_y, dim_z, dim_t, varid, x_id, y_id, z_id, t_id, i, st
+    real, allocatable :: x_coord(:), y_coord(:)
+
+    allocate(x_coord(nx), y_coord(ny))
+    x_coord = (/ (real(i), i = 1, nx) /)
+    y_coord = (/ (real(i), i = 1, ny) /)
+
+    st = nf90_create(trim(out_nc), ior(NF90_CLOBBER, NF90_64BIT_OFFSET), ncid)
+    call nf_check(st, 'nf90_create vel')
+
+    call nf_check(nf90_def_dim(ncid, trim(x_dim_name), nx, dim_x), 'def_dim x')
+    call nf_check(nf90_def_dim(ncid, trim(y_dim_name), ny, dim_y), 'def_dim y')
+    call nf_check(nf90_def_dim(ncid, 'z_l', nz, dim_z), 'def_dim z_l')
+    call nf_check(nf90_def_dim(ncid, 'Time', NF90_UNLIMITED, dim_t), 'def_dim Time')
+
+    call nf_check(nf90_def_var(ncid, trim(x_dim_name), NF90_FLOAT, (/dim_x/), varid=x_id), 'def x')
+    call nf_check(nf90_def_var(ncid, trim(y_dim_name), NF90_FLOAT, (/dim_y/), varid=y_id), 'def y')
+    call nf_check(nf90_def_var(ncid, 'z_l', NF90_FLOAT, (/dim_z/), varid=z_id), 'def z_l')
+    call nf_check(nf90_def_var(ncid, 'Time', NF90_DOUBLE, (/dim_t/), varid=t_id), 'def Time')
+
+    call nf_check(nf90_def_var(ncid, trim(var_name), NF90_FLOAT, &
+                               (/dim_x, dim_y, dim_z, dim_t/), varid=varid), 'def vel')
+    call nf_check(nf90_def_var_fill(ncid, varid, NF90_FILL, fill_val), 'def_var_fill vel')
+    call nf_check(nf90_put_att(ncid, varid, '_FillValue', fill_val), 'put _FillValue')
+    call nf_check(nf90_put_att(ncid, varid, 'missing_value', fill_val), 'put missing_value')
+    call nf_check(nf90_put_att(ncid, varid, 'units', 'm s-1'), 'put units')
+    call nf_check(nf90_put_att(ncid, varid, 'long_name', &
+                               'Total velocity remapped conservatively to z* layers'), 'put long_name')
+
+    call nf_check(nf90_enddef(ncid), 'enddef vel')
+
+    call nf_check(nf90_put_var(ncid, x_id, x_coord), 'put x')
+    call nf_check(nf90_put_var(ncid, y_id, y_coord), 'put y')
+    call nf_check(nf90_put_var(ncid, z_id, z_levels), 'put z_l')
+    call nf_check(nf90_put_var(ncid, t_id, (/time_val/)), 'put Time')
+
+    call nf_check(nf90_put_var(ncid, varid, reshape(vel, (/nx, ny, nz, 1/))), 'put vel')
+    call nf_check(nf90_close(ncid), 'close vel')
+    deallocate(x_coord, y_coord)
+  contains
+    subroutine nf_check(status, ctx)
+      integer,          intent(in) :: status
+      character(len=*), intent(in) :: ctx
+      if (status /= NF90_NOERR) then
+        write(6,*) 'NetCDF error in ', trim(ctx), ': ', trim(nf90_strerror(status))
+        call exit(5)
+      end if
+    end subroutine nf_check
+  end subroutine write_vel_nc
 end module hycom_io_utils
