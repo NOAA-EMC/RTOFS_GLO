@@ -7,27 +7,31 @@ program archv2mom6z
   real, parameter    :: thref = 1.0e-3     ! m to km
   real, parameter    :: g_hycom = 9806.0   ! g * 1000 m
   integer, parameter :: padding = 4096     ! hycom binary file padding
+  real, parameter    :: default_lowest_temp = -2.0 ! default minimum allowed temp (degC)
 
-  character(len=240) :: varname, archv_a, archv_b, depth_a, grid_a, depths_in, out_nc ! CLI paths/var
-  character(len=240) :: arg                                                            ! current CLI token
-  integer            :: narg, i, k, idx, ios, krec_ssh                                 ! arg/loop indices & record
-  integer            :: smooth, itype                                                  ! smoothing & interp flags
-  integer            :: idm, jdm, kdm, nsurf, nlay, iexpt, yrflag, npad, nrecl, kz      ! grid/meta dims
-  real               :: thbase, sigma(99), time                                        ! archive header scalars
-  real               :: srf_min, srf_max, ssh_min, ssh_max, dz_min, dz_max             ! wet-cell diagnostics
-  logical            :: found_ssh                                                      ! record lookup status
-  real               :: pad(padding)                                                   ! direct-access pad buffer
-  real, allocatable    :: depth(:,:), depth_out(:,:), srfhgt(:,:), ssh_m(:,:), ssh_out(:,:) ! 2D bathy/SSH
-  real, allocatable    :: z_levels(:), z_if(:), dz_3d(:,:,:), dz_out(:,:,:)            ! z* grid & thicknesses
-  logical, allocatable :: wet_raw(:,:), wet_out(:,:), wet_dz(:,:,:)                    ! wet-cell masks
+  character(len=240) :: varname, vnorm, archv_a, archv_b, depth_a, grid_a, depths_in, out_nc ! CLI paths & var names
+  character(len=240) :: rec_name, nc_var, nc_units, nc_long, arg                             ! record & NetCDF metadata
+  integer            :: narg, i, j, k, l, idx, ios, krec_ssh, krec_3d                         ! indices & record numbers
+  integer            :: smooth, itype                                                      ! smoothing & interp flags
+  integer            :: idm, jdm, kdm, nsurf, nlay, iexpt, yrflag, npad, nrecl, kz          ! grid & archive dims
+  real               :: thbase, sigma(99), time, lowest_temp                               ! archive header & temp floor
+  real               :: srf_min, srf_max, ssh_min, ssh_max, dz_min, dz_max, tr_min, tr_max ! wet-cell diagnostics
+  logical            :: found_ssh, found_3d, is_tracer                                   ! lookup & branch flags
+  real               :: pad(padding)                                                       ! direct-access pad buffer
+  integer            :: n_temp_clipped                                                     ! count of clipped wet temp cells
+  real, allocatable    :: depth(:,:), depth_out(:,:), srfhgt(:,:), ssh_m(:,:), ssh_out(:,:) ! 2D bathy & SSH
+  real, allocatable    :: z_levels(:), z_if(:), dz_3d(:,:,:), dz_out(:,:,:)                ! z* grid & thicknesses
+  real, allocatable    :: dp_3d(:,:,:), src_3d(:,:,:), tr_3d(:,:,:), tr_out(:,:,:)        ! 3D HYCOM & remapped T/S
+  logical, allocatable :: wet_raw(:,:), wet_out(:,:), wet_dz(:,:,:), wet_tr(:,:,:)        ! wet-cell masks
 
-  smooth = 0  ! default for smoothing option
-  itype  = 1  ! default for interpolation
+  smooth      = 0                   ! default for smoothing option
+  itype       = 1                   ! default for interpolation
+  lowest_temp = default_lowest_temp ! default minimum allowed temp (degC)
 
-  ! Read all positional and optional CLI arguments
+  ! Read all positional CLI arguments
   narg = command_argument_count()
   if (narg < 6) then
-    write(6,*) 'Usage: archv2mom6z <var> <archv.a> <depth.a> <grid.a> <depths.in> <out.nc> [--smooth 0|1] [--itype 0..3]'
+    write(6,*) 'Usage: archv2mom6z <var> <archv.a> <depth.a> <grid.a> <depths.in> <out.nc> [--smooth 0|1] [--itype 0..3] [--lowest-temp VAL]'
     call exit(1)
   end if
 
@@ -55,6 +59,12 @@ program archv2mom6z
       read(arg, *, iostat=ios) itype
       if (ios /= 0) call exit(1)
       i = i + 2
+    case ('--lowest-temp')
+      if (i + 1 > narg) call exit(1)
+      call get_command_argument(i + 1, arg)
+      read(arg, *, iostat=ios) lowest_temp
+      if (ios /= 0) call exit(1)
+      i = i + 2
     case default
       write(6,*) 'Error: unknown optional argument: ', trim(arg)
       call exit(1)
@@ -65,12 +75,18 @@ program archv2mom6z
   call validate_smooth_itype(smooth, itype, strict_exit=.true.)
   call log_smooth_itype_context(varname, smooth, itype)
 
-  if (trim(varname) /= 'ssh' .and. trim(varname) /= 'dz' .and. trim(varname) /= 'h') then
-    write(6,*) 'Error: supported vars are ssh, dz, h; got ', trim(varname)
+  ! Normalize alias names (tem->temp, sal->saln) so record lookup and NetCDF naming match
+  vnorm = trim(varname)
+  if (vnorm == 'tem') vnorm = 'temp'
+  if (vnorm == 'sal') vnorm = 'saln'
+
+  is_tracer = (vnorm == 'temp' .or. vnorm == 'saln')
+  if (vnorm /= 'ssh' .and. vnorm /= 'dz' .and. vnorm /= 'h' .and. .not. is_tracer) then
+    write(6,*) 'Error: supported vars are ssh, dz, h, temp, saln; got ', trim(varname)
     call exit(1)
   end if
 
-  ! Read target depths (cell center values) and archive metadata
+  ! Read target z* cell centers and HYCOM archive .b metadata
   call read_depths_z_levels(depths_in, kz, z_levels)
 
   idx = len_trim(archv_a)
@@ -102,12 +118,12 @@ program archv2mom6z
     inquire(iolength=nrecl) depth, pad(1:npad)
   end if
 
-  ! Read static bathymetry
+  ! Read static bathymetry (record 1 of depth.a)
   call open_da_file(51, depth_a, 'old', nrecl)
   call read_da_record(depth, idm, jdm, 1, 51, depth_a)
   close(51)
 
-  ! SSH is always read because it is used to define z* levels
+  ! SSH is always read because z* layer thicknesses use eta = srfhgt / (thref * g_hycom)
   call find_archv_record(archv_b, 'srfhgt', krec_ssh, found_ssh)
   if (.not. found_ssh) then
     write(6,*) 'Error: srfhgt record not found in ', trim(archv_b)
@@ -136,13 +152,18 @@ program archv2mom6z
     ssh_m = spval
   end where
 
+  ! Optional 2D smoothing hook (smooth == 1) sits before grid truncation/remapping
+  if (smooth == 1 .and. vnorm /= 'ssh') then
+    write(6,'(A)') 'Note: smooth=1 requested; 3D pre-remap 2D smoothing hook is a no-op pending mask-aware smoother.'
+  end if
+
   ! Map bathymetry to MOM6 symmetric tripole h-grid (rows 1..jdm-1, matching h2m_p)
   call map_h_drop_top_row(depth, depth, idm, jdm, spval, depth_out)
 
-  if (trim(varname) == 'ssh') then
+  if (vnorm == 'ssh') then
+    ! Truncate SSH to MOM6 h-grid, mask land for ncview, and write single-variable NetCDF
     call map_h_drop_top_row(ssh_m, depth, idm, jdm, spval, ssh_out)
 
-    ! Mask land and non-finite cells using NetCDF float fill value for ncview
     where (depth_out <= 0.0 .or. depth_out >= 0.5 * spval .or. &
            ssh_out >= 0.5 * spval .or. ssh_out /= ssh_out)
       ssh_out = NF90_FILL_REAL
@@ -161,7 +182,8 @@ program archv2mom6z
 
     call write_ssh_nc(out_nc, idm, jdm - 1, ssh_out, dble(time), NF90_FILL_REAL)
     write(6,'(A,A)') 'SSH NetCDF written to: ', trim(out_nc)
-  else
+
+  else if (vnorm == 'dz' .or. vnorm == 'h') then
     ! Compute SSH-coupled z* interfaces and partial-bottom-step layer thicknesses
     allocate(z_if(kz + 1), dz_3d(idm, jdm, kz), dz_out(idm, jdm - 1, kz), &
              wet_dz(idm, jdm - 1, kz), stat=ios)
@@ -193,5 +215,115 @@ program archv2mom6z
 
     call write_dz_nc(out_nc, idm, jdm - 1, kz, dz_out, z_levels, dble(time), NF90_FILL_REAL)
     write(6,'(A,A)') 'z* dz NetCDF written to: ', trim(out_nc)
+
+  else
+    ! --------------------------------------------------------------------------
+    ! Stage 4: Conservative layer2c remapping of temp / saln onto z* layers
+    !   - Reconstruct target z* thicknesses dz_3d (coupled to depth + ssh_m)
+    !   - Read per-layer HYCOM thknss (dp) and tracer (temp or salin) records
+    !   - Convert dp from pressure-thickness (Pa/g-scaled) to meters
+    !   - Remap each wet column conservatively onto dz_3d, drop j=jdm, mask land
+    ! --------------------------------------------------------------------------
+    allocate(z_if(kz + 1), dz_3d(idm, jdm, kz), &
+             dp_3d(idm, jdm, kdm), src_3d(idm, jdm, kdm), &
+             tr_3d(idm, jdm, kz), tr_out(idm, jdm - 1, kz), &
+             wet_tr(idm, jdm - 1, kz), stat=ios)
+    if (ios /= 0) then
+      write(6,*) 'Error: allocation failed for tracer remapping arrays'
+      call exit(2)
+    end if
+
+    ! Build identical z* target thicknesses as the dz/h branch so tracer budgets align
+    call compute_zstar_interfaces(kz, z_levels, z_if)
+    call compute_zstar_dz(idm, jdm, kz, depth, ssh_m, z_if, spval, dz_3d)
+
+    ! Map normalized tracer names to HYCOM .b record labels and MOM6 NetCDF metadata
+    if (vnorm == 'temp') then
+      rec_name = 'temp'
+      nc_var   = 'temp'
+      nc_units = 'degC'
+      nc_long  = 'Potential temperature remapped to z* layers'
+    else
+      rec_name = 'salin'
+      nc_var   = 'saln'
+      nc_units = 'psu'
+      nc_long  = 'Salinity remapped to z* layers'
+    end if
+
+    ! Read all kdm source layers of thknss and the requested tracer from archv.a
+    call open_da_file(11, archv_a, 'old', nrecl)
+    do l = 1, kdm
+      call find_archv_layer_record(archv_b, 'thknss', l, nlay, krec_3d, found_3d)
+      if (.not. found_3d) then
+        write(6,'(A,I0)') 'Error: thknss record missing for layer ', l
+        call exit(4)
+      end if
+      call read_da_record(dp_3d(:,:,l), idm, jdm, krec_3d, 11, archv_a)
+
+      call find_archv_layer_record(archv_b, trim(rec_name), l, nlay, krec_3d, found_3d)
+      if (.not. found_3d) then
+        write(6,'(A,A,A,I0)') 'Error: ', trim(rec_name), ' record missing for layer ', l
+        call exit(4)
+      end if
+      call read_da_record(src_3d(:,:,l), idm, jdm, krec_3d, 11, archv_a)
+    end do
+    close(11)
+
+    ! Convert HYCOM layer thicknesses to meters; zero out fill/land cells for interface sums
+    where (dp_3d < 0.5 * spval)
+      dp_3d = dp_3d / g_hycom
+    elsewhere
+      dp_3d = 0.0
+    end where
+
+    ! Column-by-column conservative remapping onto the SSH-adjusted z* bins
+    tr_3d = spval
+    do j = 1, jdm
+      do i = 1, idm
+        if (depth(i, j) > 0.0 .and. depth(i, j) < 0.5 * spval .and. &
+            ssh_m(i, j) < 0.5 * spval .and. ssh_m(i, j) == ssh_m(i, j)) then
+          call remap_column_layer2c(kdm, dp_3d(i,j,:), src_3d(i,j,:), &
+                                      kz, dz_3d(i,j,:), itype, spval, tr_3d(i,j,:))
+        end if
+      end do
+    end do
+
+    ! Truncate to MOM6 h-grid (1..jdm-1) and apply NF90_FILL_REAL to land/non-finite cells
+    do k = 1, kz
+      call map_h_drop_top_row(tr_3d(:,:,k), depth, idm, jdm, spval, tr_out(:,:,k))
+      where (depth_out <= 0.0 .or. depth_out >= 0.5 * spval .or. &
+             tr_out(:,:,k) >= 0.5 * spval .or. tr_out(:,:,k) /= tr_out(:,:,k))
+        tr_out(:,:,k) = NF90_FILL_REAL
+      end where
+    end do
+
+    ! Log wet-cell min/max bounds for quick sanity checking against .b
+    wet_tr = (tr_out /= NF90_FILL_REAL .and. tr_out == tr_out)
+    if (any(wet_tr)) then
+      tr_min = minval(tr_out, mask=wet_tr)
+      tr_max = maxval(tr_out, mask=wet_tr)
+    else
+      tr_min = NF90_FILL_REAL
+      tr_max = NF90_FILL_REAL
+    end if
+    write(6,'(A,A,A,2F14.5)') trim(nc_var), '_out (j=1..jdm-1, z_l) min,max = ', ' ', tr_min, tr_max
+
+    ! Clamp unphysical/cold-bias potential temperatures on wet cells for temp
+    if (vnorm == 'temp') then
+      n_temp_clipped = count(wet_tr .and. tr_out < lowest_temp)
+      where (wet_tr .and. tr_out < lowest_temp)
+        tr_out = lowest_temp
+      end where
+      if (any(wet_tr)) then
+        tr_min = minval(tr_out, mask=wet_tr)
+        tr_max = maxval(tr_out, mask=wet_tr)
+      end if
+      write(6,'(A,F8.3,A,I0,A,2F14.5)') 'temp clipping: floored < ', lowest_temp, &
+        ' degC (', n_temp_clipped, ' cells); post-clip min,max = ', tr_min, tr_max
+    end if
+
+    call write_tracer_nc(out_nc, trim(nc_var), trim(nc_units), trim(nc_long), &
+                         idm, jdm - 1, kz, tr_out, z_levels, dble(time), NF90_FILL_REAL)
+    write(6,'(A,A,A)') trim(nc_var), ' NetCDF written to: ', trim(out_nc)
   end if
 end program archv2mom6z

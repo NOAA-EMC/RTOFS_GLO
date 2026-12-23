@@ -14,7 +14,8 @@ module hycom_io_utils
             find_archv_record, read_depths_z_levels, &
             map_h_drop_top_row, write_ssh_nc, &
             validate_smooth_itype, log_smooth_itype_context, &
-            compute_zstar_interfaces, compute_zstar_dz, write_dz_nc
+            compute_zstar_interfaces, compute_zstar_dz, write_dz_nc, &
+            remap_column_layer2c, write_tracer_nc, find_archv_layer_record
 
 contains
 
@@ -743,4 +744,215 @@ contains
     call check_nc(nf90_close(ncid))
   end subroutine write_dz_nc
 
+  ! ----------------------------------------------------------------------------
+  ! Subroutine: remap_column_layer2c
+  ! Description: Conservative column remapping from HYCOM native layers (dp_m,
+  !              src_kdm) onto z* target layer thicknesses (dz_kz), adapted from
+  !              layer2c in HYCOM-tools:
+  !              https://github.com/HYCOM/HYCOM-tools/blob/682ecaa0c464b85341f6be76275bf82db916823f/archive/src/layer2z.f#L641
+  ! Procedure:
+  !   - Build cumulative HYCOM layer interfaces z_src(0:kdm) from dp_m (m)
+  !   - Build cumulative target z* interfaces z_dst(0:kz) from dz_kz (m)
+  !   - Integrate overlapping intervals [max(z_src_l, z_dst_k), min(z_src_r, z_dst_k+1)]
+  !     (itype=0 piecewise-constant; itype>=1 uses piecewise-constant fallback until
+  !      PLM/PPM/PCHIP slope limiters are wired, clamping any zero-thickness bin)
+  ! ----------------------------------------------------------------------------
+  subroutine remap_column_layer2c(kdm, dp_m, src_col, kz, dz_kz, itype, spval, dst_col)
+    integer, intent(in)  :: kdm, kz, itype          ! source layers, target z* layers, interp flag
+    real,    intent(in)  :: dp_m(kdm), src_col(kdm) ! HYCOM thickness (m) & tracer column
+    real,    intent(in)  :: dz_kz(kz)               ! target z* layer thicknesses (m)
+    real,    intent(in)  :: spval                   ! HYCOM fill/missing value
+    real,    intent(out) :: dst_col(kz)             ! remapped tracer on z* layers
+
+    integer :: k, l                                 ! target and source indices
+    real    :: z_src(0:kdm), z_dst(0:kz)            ! cumulative layer interfaces (m)
+    real    :: z0, z1, ov, num, den, val            ! overlap bounds, integral & mean
+    real    :: src_tot, dst_tot                     ! total source/target column heights
+
+    dst_col = spval
+
+    z_src(0) = 0.0
+    src_tot  = 0.0
+    do l = 1, kdm
+      if (dp_m(l) > 0.0 .and. dp_m(l) < 0.5 * spval .and. dp_m(l) == dp_m(l)) then
+        src_tot = src_tot + dp_m(l)
+      end if
+      z_src(l) = src_tot
+    end do
+    if (src_tot <= 0.0) return
+
+    z_dst(0) = 0.0
+    dst_tot  = 0.0
+    do k = 1, kz
+      if (dz_kz(k) > 0.0 .and. dz_kz(k) < 0.5 * spval .and. dz_kz(k) == dz_kz(k)) then
+        dst_tot = dst_tot + dz_kz(k)
+      end if
+      z_dst(k) = dst_tot
+    end do
+    if (dst_tot <= 0.0) return
+
+    ! itype=0 (sample/PCM) is active; higher itype values fall back to conservative PCM
+    ! until slope-limited PLM/PPM/PCHIP reconstructions are added.
+    do k = 1, kz
+      if (dz_kz(k) <= 0.0 .or. dz_kz(k) >= 0.5 * spval .or. dz_kz(k) /= dz_kz(k)) cycle
+      z0 = z_dst(k - 1)
+      z1 = z_dst(k)
+      num = 0.0
+      den = 0.0
+      do l = 1, kdm
+        if (src_col(l) >= 0.5 * spval .or. src_col(l) /= src_col(l)) cycle
+        ov = min(z1, z_src(l)) - max(z0, z_src(l - 1))
+        if (ov > 0.0) then
+          num = num + ov * src_col(l)
+          den = den + ov
+        end if
+      end do
+      if (den > 0.0) then
+        dst_col(k) = num / den
+      else if (k > 1 .and. dst_col(k - 1) < 0.5 * spval) then
+        dst_col(k) = dst_col(k - 1)
+      else
+        val = 0.0
+        do l = kdm, 1, -1
+          if (src_col(l) < 0.5 * spval .and. src_col(l) == src_col(l)) then
+            val = src_col(l)
+            exit
+          end if
+        end do
+        dst_col(k) = val
+      end if
+    end do
+  end subroutine remap_column_layer2c
+
+  ! ----------------------------------------------------------------------------
+  ! Subroutine: write_tracer_nc
+  ! Description: Writes 64-bit offset 3D tracer NetCDF (xh, yh, z_l, Time)
+  !              with NF90_FILL, _FillValue, and missing_value for ncview.
+  ! ----------------------------------------------------------------------------
+  subroutine write_tracer_nc(nc_filename, var_name, units_str, long_name_str, &
+                             nx, ny, nz, fld_out, z_levels, time_days, fill_val)
+    character(len=*), intent(in) :: nc_filename, var_name, units_str, long_name_str
+    integer,          intent(in) :: nx, ny, nz
+    real,             intent(in) :: fld_out(nx, ny, nz), z_levels(nz), fill_val
+    double precision, intent(in) :: time_days
+
+    integer          :: ncid, dimids(4), xh_dimid, yh_dimid, zl_dimid, time_dimid
+    integer          :: varid_fld, varid_zl, varid_time
+    integer          :: start4(4), count4(4)
+    double precision :: tvec(1)
+
+    call check_nc(nf90_create(trim(nc_filename), &
+                  ior(nf90_clobber, ior(nf90_64bit_offset, nf90_nofill)), ncid))
+
+    call check_nc(nf90_def_dim(ncid, 'xh', nx, xh_dimid))
+    call check_nc(nf90_def_dim(ncid, 'yh', ny, yh_dimid))
+    call check_nc(nf90_def_dim(ncid, 'z_l', nz, zl_dimid))
+    call check_nc(nf90_def_dim(ncid, 'Time', NF90_UNLIMITED, time_dimid))
+
+    call check_nc(nf90_def_var(ncid, 'Time', NF90_DOUBLE, (/ time_dimid /), varid_time))
+    call check_nc(nf90_put_att(ncid, varid_time, 'units', 'days'))
+    call check_nc(nf90_put_att(ncid, varid_time, 'cartesian_axis', 'T'))
+
+    call check_nc(nf90_def_var(ncid, 'z_l', NF90_FLOAT, (/ zl_dimid /), varid_zl))
+    call check_nc(nf90_put_att(ncid, varid_zl, 'units', 'm'))
+    call check_nc(nf90_put_att(ncid, varid_zl, 'positive', 'down'))
+    call check_nc(nf90_put_att(ncid, varid_zl, 'cartesian_axis', 'Z'))
+
+    dimids = (/ xh_dimid, yh_dimid, zl_dimid, time_dimid /)
+    call check_nc(nf90_def_var(ncid, trim(var_name), NF90_FLOAT, dimids, varid_fld))
+    call check_nc(nf90_def_var_fill(ncid, varid_fld, NF90_FILL, fill_val))
+    call check_nc(nf90_put_att(ncid, varid_fld, '_FillValue', fill_val))
+    call check_nc(nf90_put_att(ncid, varid_fld, 'missing_value', fill_val))
+    call check_nc(nf90_put_att(ncid, varid_fld, 'units', trim(units_str)))
+    call check_nc(nf90_put_att(ncid, varid_fld, 'long_name', trim(long_name_str)))
+
+    call check_nc(nf90_enddef(ncid))
+
+    tvec(1) = time_days
+    call check_nc(nf90_put_var(ncid, varid_time, tvec, start=(/ 1 /), count=(/ 1 /)))
+    call check_nc(nf90_put_var(ncid, varid_zl, z_levels))
+
+    start4 = (/ 1, 1, 1, 1 /)
+    count4 = (/ nx, ny, nz, 1 /)
+    call check_nc(nf90_put_var(ncid, varid_fld, fld_out, start=start4, count=count4))
+
+    call check_nc(nf90_close(ncid))
+  end subroutine write_tracer_nc
+
+  ! ----------------------------------------------------------------------------
+  ! Subroutine: find_archv_layer_record
+  ! Description: Finds the 1-based direct-access .a record index for a 3D
+  !              layered field (e.g., thknss, temp, salin) at layer k_target
+  !              by scanning .b metadata lines after the 'field ... time step'
+  !              header, matching HYCOM's nlay-spaced record layout.
+  ! ----------------------------------------------------------------------------
+  subroutine find_archv_layer_record(b_filename, field_name, k_target, nlay, krec, found)
+    character(len=*), intent(in)  :: b_filename, field_name
+    integer,          intent(in)  :: k_target, nlay
+    integer,          intent(out) :: krec
+    logical,          intent(out) :: found
+
+    character(len=512) :: line, rest, tok
+    integer            :: unit_b, ios, rec_idx, occ_idx, k_layer, eq_pos, sp_pos, ios_tok
+    integer            :: nstep_dummy
+    real               :: time_dummy, sigma_dummy
+    logical            :: past_header
+
+    found   = .false.
+    krec    = 0
+    occ_idx = 0
+
+    open(newunit=unit_b, file=trim(b_filename), status='old', action='read', iostat=ios)
+    if (ios /= 0) return
+
+    past_header = .false.
+    rec_idx     = 0
+
+    do
+      read(unit_b, '(A)', iostat=ios) line
+      if (ios /= 0) exit
+
+      if (.not. past_header) then
+        if (index(line, 'field') > 0 .and. index(line, 'time step') > 0) then
+          past_header = .true.
+        end if
+        cycle
+      end if
+
+      line = adjustl(line)
+      if (len_trim(line) == 0) cycle
+
+      rec_idx = rec_idx + 1
+
+      eq_pos = index(line, '=')
+      sp_pos = index(line, ' ')
+      if (eq_pos > 1 .and. (sp_pos == 0 .or. eq_pos < sp_pos)) then
+        tok  = line(1:eq_pos - 1)
+        rest = adjustl(line(eq_pos + 1:))
+      else if (sp_pos > 1) then
+        tok  = line(1:sp_pos - 1)
+        rest = adjustl(line(sp_pos + 1:))
+      else
+        tok  = line
+        rest = ''
+      end if
+
+      if (trim(tok) == trim(field_name)) then
+        occ_idx = occ_idx + 1
+        k_layer = -1
+        if (len_trim(rest) > 0) then
+          read(rest, *, iostat=ios_tok) nstep_dummy, time_dummy, k_layer, sigma_dummy
+          if (ios_tok /= 0) k_layer = -1
+        end if
+
+        if (k_layer == k_target .or. (k_layer < 0 .and. occ_idx == k_target)) then
+          krec  = rec_idx
+          found = .true.
+          exit
+        end if
+      end if
+    end do
+
+    close(unit_b)
+  end subroutine find_archv_layer_record
 end module hycom_io_utils
